@@ -1505,8 +1505,15 @@ def has_voice_activity(server_obj, name=None):
 		"new", "mention", "mentions", "unread", "level",
 	)
 
-	participant_names = []
+	# Each child is a cross-process call, and this runs from the server
+	# item's name getter while the user arrows the list.  The first
+	# participant is enough, and badges sit in front of the user names,
+	# so stop after a handful of children either way.
+	seen = 0
 	for child in _iter_children(server_obj):
+		seen += 1
+		if seen > 6:
+			break
 		child_name = base_name(child)
 		if not child_name:
 			continue
@@ -1530,10 +1537,9 @@ def has_voice_activity(server_obj, name=None):
 		if len(lower) < 2:
 			continue
 
-		# This looks like a voice participant username
-		participant_names.append(child_name)
+		return True
 
-	return len(participant_names) > 0
+	return False
 
 
 def get_voice_participants_from_server(server_obj):

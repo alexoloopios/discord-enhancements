@@ -19,7 +19,8 @@
 # PERFORMANCE RULES (must be observed to avoid lag):
 #   - event_NVDAObject_init  -- O(1), no tree walks
 #   - chooseNVDAObjectOverlayClasses -- O(1), no tree walks
-#   - event_liveRegionChange -- O(1), reads name/children of one object
+#   - event_liveRegionChange -- role check, then the object's own name.
+#     Never walk children.  Sidebar roles are ignored before the name fetch.
 #   - _discordCaptor -- O(1), just key comparisons
 #   - Tree walking ONLY happens inside explicit command handlers
 
@@ -103,6 +104,31 @@ _CHROME_RUN_GAP = 40
 # write in a sentence, and Discord's chrome always contributes several, so
 # two neighbours are enough to be confident without catching real messages.
 _CHROME_RUN_MIN = 2
+
+# Roles that are Discord's sidebars (server tree, channel list, member
+# list, landmarks) rather than a chat message.  A live-region or alert
+# event on one of these must be dropped before its name is read: Chromium
+# builds that name from the children, and NVDA then speaks it
+# (NVDAObjects.event_liveRegionChange, and IAccessible.event_alert via
+# recursiveDescendants).  Doing the read from this handler is what made
+# arrowing the server list stall after the repeated-announcement fix.
+_SIDEBAR_EVENT_ROLES = frozenset({
+	controlTypes.Role.TREEVIEW,
+	controlTypes.Role.TREEVIEWITEM,
+	controlTypes.Role.LIST,
+	controlTypes.Role.GROUPING,
+	controlTypes.Role.PANE,
+	controlTypes.Role.LANDMARK,
+	controlTypes.Role.REGION,
+	controlTypes.Role.SECTION,
+	controlTypes.Role.WINDOW,
+	controlTypes.Role.APPLICATION,
+	controlTypes.Role.DOCUMENT,
+	controlTypes.Role.TOOLBAR,
+	controlTypes.Role.TITLEBAR,
+	controlTypes.Role.MENUBAR,
+	controlTypes.Role.TABCONTROL,
+})
 
 # Unread and mention badges.  Discord fires these as live-region changes on
 # the server and DM lists whenever a message arrives in a conversation the
@@ -338,6 +364,7 @@ class AppModule(appModuleHandler.AppModule):
 		self._discordHwnd = 0
 		self._terminated = False
 		self._lastInteractionTime = 0.0
+		self._speechFilter = None
 
 		# Background polling thread — UIA reads happen off the main
 		# thread so they never block keyboard/speech processing.
@@ -345,10 +372,22 @@ class AppModule(appModuleHandler.AppModule):
 		self._pollThread = threading.Thread(
 			target=self._pollLoop, daemon=True, name="DiscordUiaPoll")
 		self._pollThread.start()
+		# NVDA's in-process IA2 live-region hook (nvdaHelper/remote/ia2LiveRegions.cpp)
+		# speaks through speech.speakText, not event_liveRegionChange.  When the
+		# changed node sits in an atomic region, that text is the whole region —
+		# Discord's server list — and speaking it ties up the main thread.
+		# filter_speechSequence arrived in NVDA 2024.2; 2024.1 still loads
+		# without it, and the event handlers cover that release.
+		self._speechFilter = getattr(
+			speech.extensions, "filter_speechSequence", None)
+		if self._speechFilter is not None:
+			self._speechFilter.register(self._filterSpeechSequence)
 		log.info("Discord Enhancements appModule loaded")
 
 	def terminate(self):
 		self._terminated = True
+		if self._speechFilter is not None:
+			self._speechFilter.unregister(self._filterSpeechSequence)
 		self._pollStopEvent.set()  # wake thread so it exits
 		if self._pollThread:
 			self._pollThread.join(timeout=2.0)
@@ -926,27 +965,94 @@ class AppModule(appModuleHandler.AppModule):
 	# Reactive event handlers (fast-path, supplement polling)
 	# ------------------------------------------------------------------
 
-	def event_liveRegionChange(self, obj, nextHandler):
-		"""Replace Discord's over-broad live-region announcement.
+	def _isSidebarEvent(self, obj):
+		"""Return True if *obj* is sidebar chrome rather than a message.
 
-		Discord sometimes exposes the application root as the changed live
-		region.  NVDA's default handler then speaks the notification followed
-		by names from most of the window.  This add-on already owns Discord
-		message announcements, so deliberately don't call nextHandler here.
+		Role only.  The name of a server tree or list is what NVDA was
+		reading out in full, and fetching it walks that tree.
 		"""
-		if self._shouldAnnounce():
-			text = uia.safe_name(obj) or ""
-			if not text:
-				text = uia.read_message_content(obj)
-			if text and text != "(empty message)":
-				self._announceEventText(text)
+		return uia.safe_role(obj) in _SIDEBAR_EVENT_ROLES
+
+	def event_nameChange(self, obj, nextHandler):
+		"""Ignore name changes on the server tree.
+
+		NVDA speaks a name change when it happens on the focused object
+		(NVDAObjects.event_nameChange).  Discord rewrites the focused
+		server's name on every badge and presence update, and this add-on's
+		server overlay walks that item's children to answer.  The server was
+		already spoken when it gained focus.
+		"""
+		# Only the server tree.  Channel and member rows are list items and
+		# still report genuine name changes.
+		try:
+			role = obj.role
+		except (COMError, AttributeError, Exception):
+			nextHandler()
+			return
+		if role in (controlTypes.Role.TREEVIEW, controlTypes.Role.TREEVIEWITEM):
+			return
+		nextHandler()
+
+	def _filterSpeechSequence(self, speechSequence):
+		"""Drop a live-region dump of the Discord window or server list.
+
+		Registered with speech.extensions.filter_speechSequence.  IA2 live
+		regions arrive as one string via speech.speakText; focus speech
+		carries command objects and is left alone except for a window dump
+		long enough to contain a run of chrome names.
+		"""
+		if self._terminated or self._isDiscordForeground() is not True:
+			return speechSequence
+		text = "".join(item for item in speechSequence if isinstance(item, str))
+		# A real message or a focused server is far shorter than a dump of
+		# the sidebar plus the window chrome.  Badge text is handled in
+		# _announceEventText so an explicit read of a message is not eaten.
+		if text and len(text) >= 200 and _findChromeRunStart(text) >= 0:
+			return []
+		return speechSequence
+
+	def event_liveRegionChange(self, obj, nextHandler):
+		"""Announce a message live region without walking the server tree.
+
+		nextHandler is deliberately not called.  NVDA's object handler
+		speaks obj.name (NVDAObjects.event_liveRegionChange), and Discord
+		hands that handler a region whose name is the server list.  Chat
+		is an article or is caught by the poll; a sidebar event is ignored
+		before any name lookup.  Children are never walked from here.
+		"""
+		if not self._shouldAnnounce():
+			return
+		# Arrow keys already update this.  A burst of server-list events
+		# during that move has to yield the main thread or focus speech
+		# waits on them.  The poll announces a message once movement stops.
+		if time.time() - self._lastInteractionTime < 0.3:
+			return
+		if self._isSidebarEvent(obj):
+			return
+		text = uia.safe_name(obj)
+		if not text or text == "(empty message)" or len(text) > 4000:
+			return
+		self._announceEventText(text)
 
 	def event_alert(self, obj, nextHandler):
-		"""Replace Discord's default alert announcement with filtered text."""
-		if self._shouldAnnounce():
-			text = uia.safe_name(obj) or uia.safe_value(obj) or ""
-			if text:
-				self._announceEventText(text)
+		"""Announce an alert without NVDA walking its descendants.
+
+		IAccessible.event_alert speaks every descendant list and list item.
+		On Discord that walk is the server list, so this handler does not
+		call nextHandler.  Only the alert's own name is considered.
+		"""
+		if not self._shouldAnnounce():
+			return
+		if time.time() - self._lastInteractionTime < 0.3:
+			return
+		if self._isSidebarEvent(obj):
+			return
+		if uia.safe_role(obj) != controlTypes.Role.ALERT:
+			return
+		text = uia.safe_name(obj) or uia.safe_value(obj)
+		if not text or len(text) > 4000:
+			return
+		self._announceEventText(text)
 
 	# ------------------------------------------------------------------
 	# Master capture function -- handles ALL command-layer logic
