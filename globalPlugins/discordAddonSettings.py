@@ -29,6 +29,16 @@ _CONFSPEC = {
 	"verbosityLevel": "integer(default=1, min=0, max=3)",
 }
 
+# Fallback defaults, mirrored from _CONFSPEC above.  They are used only if the
+# [discordAddon] section cannot be read for some reason, so the settings panel
+# never raises while the spec is being registered.
+_DEFAULTS = {
+	"commandPrefix": "[",
+	"announceChatMessages": True,
+	"announceMentionAlerts": False,
+	"verbosityLevel": 1,
+}
+
 
 def _registerConfig():
 	"""Merge the add-on's config spec into NVDA's global config."""
@@ -36,6 +46,26 @@ def _registerConfig():
 		config.conf.spec["discordAddon"] = _CONFSPEC
 	except Exception:
 		log.error("Failed to register discordAddon config spec", exc_info=True)
+
+
+def _getConfig(key):
+	"""Return a discordAddon setting, falling back to its default."""
+	try:
+		return config.conf["discordAddon"][key]
+	except KeyError:
+		return _DEFAULTS[key]
+
+
+def _setConfig(key, value):
+	"""Set a discordAddon setting."""
+	config.conf["discordAddon"][key] = value
+
+
+# Register the spec at module import time, before any app module or background
+# thread can look up the section.  A lookup that happens before the spec exists
+# caches a KeyError in config.conf's AggregatedSection, so all later reads of
+# [discordAddon] keep raising even after the spec is added.
+_registerConfig()
 
 
 # ---------------------------------------------------------------------------
@@ -63,9 +93,7 @@ class DiscordAddonSettingsPanel(SettingsPanel):
 			"Command &prefix key:",
 			wx.TextCtrl,
 		)
-		self.prefixEdit.SetValue(
-			config.conf["discordAddon"]["commandPrefix"]
-		)
+		self.prefixEdit.SetValue(_getConfig("commandPrefix"))
 		self.prefixEdit.SetMaxLength(20)
 
 		# --- Announce chat messages ---
@@ -76,9 +104,7 @@ class DiscordAddonSettingsPanel(SettingsPanel):
 				label="Announce incoming &chat messages",
 			)
 		)
-		self.announceChatCheckBox.SetValue(
-			config.conf["discordAddon"]["announceChatMessages"]
-		)
+		self.announceChatCheckBox.SetValue(_getConfig("announceChatMessages"))
 
 		# --- Announce unread and mention badges ---
 		self.announceMentionsCheckBox = sHelper.addItem(
@@ -88,9 +114,7 @@ class DiscordAddonSettingsPanel(SettingsPanel):
 				label="Announce unread and &mention alerts",
 			)
 		)
-		self.announceMentionsCheckBox.SetValue(
-			config.conf["discordAddon"]["announceMentionAlerts"]
-		)
+		self.announceMentionsCheckBox.SetValue(_getConfig("announceMentionAlerts"))
 
 		# --- Verbosity level ---
 		verbosityChoices = [
@@ -105,9 +129,7 @@ class DiscordAddonSettingsPanel(SettingsPanel):
 			wx.Choice,
 			choices=verbosityChoices,
 		)
-		self.verbosityChoice.SetSelection(
-			config.conf["discordAddon"]["verbosityLevel"]
-		)
+		self.verbosityChoice.SetSelection(_getConfig("verbosityLevel"))
 
 	def isValid(self):
 		"""Validate settings before saving."""
@@ -126,7 +148,7 @@ class DiscordAddonSettingsPanel(SettingsPanel):
 	def onSave(self):
 		"""Write settings to config and notify the app module."""
 		new_prefix = self.prefixEdit.GetValue().strip()
-		old_prefix = config.conf["discordAddon"]["commandPrefix"]
+		old_prefix = _getConfig("commandPrefix")
 
 		# --- Conflict warning ---
 		if new_prefix != old_prefix:
@@ -145,16 +167,10 @@ class DiscordAddonSettingsPanel(SettingsPanel):
 					self.prefixEdit.SetValue(old_prefix)
 					return
 
-		config.conf["discordAddon"]["commandPrefix"] = new_prefix
-		config.conf["discordAddon"]["announceChatMessages"] = (
-			self.announceChatCheckBox.IsChecked()
-		)
-		config.conf["discordAddon"]["announceMentionAlerts"] = (
-			self.announceMentionsCheckBox.IsChecked()
-		)
-		config.conf["discordAddon"]["verbosityLevel"] = (
-			self.verbosityChoice.GetSelection()
-		)
+		_setConfig("commandPrefix", new_prefix)
+		_setConfig("announceChatMessages", self.announceChatCheckBox.IsChecked())
+		_setConfig("announceMentionAlerts", self.announceMentionsCheckBox.IsChecked())
+		_setConfig("verbosityLevel", self.verbosityChoice.GetSelection())
 
 	@staticmethod
 	def _checkGestureConflict(key):
@@ -201,7 +217,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def __init__(self):
 		super().__init__()
-		_registerConfig()
 		NVDASettingsDialog.categoryClasses.append(DiscordAddonSettingsPanel)
 		log.info("Discord Enhancements global plugin loaded")
 
